@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>ActiveAggregate.Persistence.Json</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ActiveAggregate.Domain/ActiveAggregate.Domain.csproj" />
+    <ProjectReference Include="../ActiveAggregate.Runtime/ActiveAggregate.Runtime.csproj" />
+  </ItemGroup>
+</Project>

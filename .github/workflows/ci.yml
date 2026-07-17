@@ -1,0 +1,26 @@
+name: ci
+
+"on":
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Restore
+        run: dotnet restore ActiveAggregate.sln
+      - name: Build
+        run: dotnet build ActiveAggregate.sln --configuration Release --no-restore
+      - name: Test
+        run: dotnet test ActiveAggregate.sln --configuration Release --no-build --collect:"XPlat Code Coverage"
+      - name: Run sample
+        run: dotnet run --project src/ActiveAggregate.Examples.ExamAttempt.Console --configuration Release --no-build

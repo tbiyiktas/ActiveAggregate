@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>ActiveAggregate.Examples.ExamAttempt.Infrastructure</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ActiveAggregate.Runtime/ActiveAggregate.Runtime.csproj" />
+    <ProjectReference Include="../ActiveAggregate.Examples.ExamAttempt.Domain/ActiveAggregate.Examples.ExamAttempt.Domain.csproj" />
+  </ItemGroup>
+</Project>
