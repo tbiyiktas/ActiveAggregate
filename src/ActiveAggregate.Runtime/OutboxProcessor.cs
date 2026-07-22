@@ -7,12 +7,12 @@ public sealed class OutboxProcessor<TAggregate, TId, TCommand>
     where TId : notnull
     where TCommand : notnull
 {
-    private readonly IAtomicAggregateStore<TAggregate, TId, TCommand> _store;
+    private readonly IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> _store;
     private readonly IReadOnlyList<IOutboxMessageHandler> _handlers;
     private readonly TimeProvider _timeProvider;
 
     public OutboxProcessor(
-        IAtomicAggregateStore<TAggregate, TId, TCommand> store,
+        IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> store,
         IEnumerable<IOutboxMessageHandler> handlers,
         TimeProvider? timeProvider = null)
     {

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ActiveAggregate.Domain;
 using ActiveAggregate.Examples.ExamAttempt.Domain;
 using ActiveAggregate.Runtime;
 
@@ -56,7 +57,26 @@ public sealed class ExamAttemptExpirationReminderScheduler :
     }
 
     private static string EventTypeName<TEvent>() =>
-        typeof(TEvent).AssemblyQualifiedName
-        ?? typeof(TEvent).FullName
-        ?? typeof(TEvent).Name;
+        GetStableTypeName(typeof(TEvent));
+
+    private static string GetStableTypeName(Type eventType)
+    {
+        // Check if the event type implements stable IIntegrationEventType
+        if (typeof(IIntegrationEventType).IsAssignableFrom(eventType))
+        {
+            var property = eventType.GetProperty(
+                "TypeName",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
+
+            if (property?.PropertyType == typeof(string))
+            {
+                return (string)property.GetValue(null)!;
+            }
+        }
+
+        // Fallback for events without stable type names
+        return eventType.AssemblyQualifiedName
+            ?? eventType.FullName
+            ?? eventType.Name;
+    }
 }

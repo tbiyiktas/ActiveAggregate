@@ -145,7 +145,7 @@ public sealed class RuntimeContractTests
         }
     }
 
-    private sealed class ProbeStore : IAtomicAggregateStore<ProbeAggregate, Guid, ProbeCommand>
+    private sealed class ProbeStore : IAtomicAggregateTurnExecutor<ProbeAggregate, Guid, ProbeCommand>
     {
         private readonly ConcurrentDictionary<Guid, int> _currentByAggregate = new();
         private readonly ConcurrentDictionary<Guid, int> _maximumByAggregate = new();

@@ -1,5 +1,10 @@
 ﻿### **Aggregate Root’ları Actor’a Dönüştürmek: DDD ile Actor Model’in Platform Seviyesinde Sentezi**
 
+**Versiyon:** 1.4  
+**Durum:** Referans makale  
+**Son güncelleme:** 2026-07-22  
+**Not:** Önceki taslaklar `docs/archive/` altında tutulur. Bu dosya aktif/final referans metindir.
+
 #### 1. Giriş
 
 Domain-Driven Design (DDD), karmaşık iş yazılımlarında **consistency boundary** kavramını merkeze koyar. Aggregate ve Aggregate Root, bu sınırın temel yapı taşlarıdır. Ancak klasik DDD uygulamalarında Aggregate Root’ların **çalışma zamanı davranışı** genellikle yeterince tanımlanmaz. Eşzamanlı erişim, command sıralaması, tek sahiplik, idempotency ve distributed ownership gibi konular her bounded context tarafından yeniden çözülmek zorunda kalınır.
@@ -98,7 +103,23 @@ Yaklaşımın güvenilirliği beş ayrı güvence katmanıyla sağlanır:
 4. **Persistence ve Atomiklik Testleri** — State + Outbox + Processed Message atomikliği ve optimistic concurrency.
 5. **Distributed ve Chaos Testleri** — Multi-node concurrency, partition rebalance, node crash ve hot aggregate davranışı.
 
-#### 9. Avantajlar, Trade-off’lar ve Riskler
+Mevcut referans implementasyon ilk dört katmanı ve distributed ownership/reminder lease için sınırlı yarış testlerini kapsar. Gerçek node crash, partition rebalance ve otomatik hot aggregate mitigation senaryoları production platform katmanının sorumluluğu olarak ayrıca test edilmelidir.
+
+#### 9. Kod Tabanı Karşılığı ve Production Sınırı
+
+Bu makaledeki model, `ActiveAggregate` codebase’inde şu şekilde somutlaştırılmıştır:
+
+- `ActiveAggregate.Domain` saf domain modelini, `ActiveAggregate.Runtime` ise mailbox, dispatcher, lifecycle, idempotency envelope ve Outbox işleme altyapısını taşır.
+- `ActiveAggregateDispatcher` aynı Aggregate kimliği için single-reader mailbox kullanır; farklı Aggregate kimlikleri paralel çalışabilir.
+- `SqliteAtomicAggregateStore`, state snapshot, version, Outbox ve Processed Message kaydını tek SQLite transaction sınırında tutar.
+- `SqliteDurableReminderStore`, due reminder kayıtlarını claim/lease penceresiyle alır; stale worker completion kabul edilmez.
+- `SqliteAggregateOwnershipStore`, multi-owner deployment için aggregate-key lease ve fencing token referansı sağlar.
+- `ExamAttemptOutboxProjector` normal sorguları Aggregate mailbox yerine projection/read model üzerinden yürütür.
+- `ExamAttemptLifecycleProcess`, birden fazla Aggregate’i kapsayabilecek uzun süreli süreçlerin ayrı bir Process Manager Aggregate olarak modellenmesini gösterir.
+
+Bu codebase bir production ürünü değil, production-shaped reference implementation’dır. SQLite adapter varsayılan ve testli referans adapter’dır; JSON adapter obsolete/legacy durumdadır. Tam production deployment için cluster router, partition ownership rebalancing, durable broker/inbox, dead-letter policy, telemetry export ve operasyonel migration stratejisi ayrıca gerekir.
+
+#### 10. Avantajlar, Trade-off’lar ve Riskler
 
 **Avantajlar:**
 - Consistency ve concurrency sınırlarının birleşmesi
@@ -115,7 +136,7 @@ Yaklaşımın güvenilirliği beş ayrı güvence katmanıyla sağlanır:
 
 Hot Aggregate riski, özellikle yanlış Aggregate sınırları çizildiğinde ortaya çıkar.
 
-#### 10. Ölçeklenebilirlik
+#### 11. Ölçeklenebilirlik
 
 Modelin en önemli ölçeklenebilirlik avantajı şudur:
 
@@ -123,7 +144,7 @@ Modelin en önemli ölçeklenebilirlik avantajı şudur:
 
 Örneğin sınav sisteminde 100.000 eşzamanlı aday, 100.000 bağımsız ExamAttempt Actor anlamına gelir. Her Actor kendi mailbox’ında sıralı çalışırken, farklı Actor’ler cluster genelinde paralel işlenir. Bu yapı, merkezi bir darboğaz yaratmadan doğal ölçeklenebilirlik sağlar.
 
-#### 11. Uygulama ve Migration Stratejisi
+#### 12. Uygulama ve Migration Stratejisi
 
 Model üç aşamada uygulanmalıdır:
 
@@ -133,7 +154,7 @@ Model üç aşamada uygulanmalıdır:
 
 .NET’te başlangıç için lightweight custom runtime veya Microsoft Orleans tercih edilebilir.
 
-#### 12. Sonuç
+#### 13. Sonuç
 
 Bu makalede, Aggregate Root’lara **örtük Actor/Mailbox semantiği** sağlayan platform seviyesinde bir yaklaşımı savunduk.
 
@@ -142,4 +163,11 @@ Model, consistency, concurrency, ownership ve messaging sınırlarını aynı bi
 Bizim katkımız ise bu yaklaşımı **her Aggregate Root için örtük platform garantisi** haline getirmektir. Bu, **Aggregate-as-Actor** bilinen bir yaklaşım iken, **implicit actor semantics for every Aggregate Root** bizim daha katı ve platform odaklı sentezimizdir.
 
 Bu model her durumda en iyi çözüm değildir. Ancak yüksek eşzamanlılık, strict ordering ve uzun vadeli dağıtık ihtiyaç duyan domain’lerde (örneğin sınav sistemleri) belirgin iş değeri üretir. Değeri, **doğru domain problemlerinde** ve **kademeli migration** ile ortaya çıkar.
+
+#### Versiyon Geçmişi
+
+| Versiyon | Tarih | Not |
+|---|---:|---|
+| 1.4 | 2026-07-22 | Codebase karşılığı, SQLite default durumu, JSON obsolete sınırı ve production eksikleri eklendi. |
+| 1.3 | 2026-07-16 | Event Sourcing, Process Manager, test stratejisi ve ölçeklenebilirlik bölümleri final makaleye taşındı. |
 

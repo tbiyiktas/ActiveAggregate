@@ -23,8 +23,21 @@ public interface IDurableReminderStore<TId, TCommand>
         int maximumCount = 100,
         CancellationToken cancellationToken = default);
 
-    Task MarkCompletedAsync(
+    Task<IReadOnlyList<DurableReminder<TId, TCommand>>> ClaimDueAsync(
+        DateTimeOffset nowUtc,
+        DateTimeOffset claimUntilUtc,
+        string claimOwner,
+        int maximumCount = 100,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> MarkCompletedAsync(
         Guid reminderId,
+        string claimOwner,
         DateTimeOffset completedAtUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> ReleaseClaimAsync(
+        Guid reminderId,
+        string claimOwner,
         CancellationToken cancellationToken = default);
 }

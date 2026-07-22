@@ -1,19 +1,19 @@
 using ActiveAggregate.Examples.ExamAttempt.Domain;
 using ActiveAggregate.Examples.ExamAttempt.Infrastructure;
-using ActiveAggregate.Persistence.Json;
+using ActiveAggregate.Persistence.Sqlite;
 using ActiveAggregate.Runtime;
 
 var dataDirectory = Path.Combine(AppContext.BaseDirectory, "data");
 Directory.CreateDirectory(dataDirectory);
-var stateFile = Path.Combine(dataDirectory, "active-aggregate-store.json");
-var reminderFile = Path.Combine(dataDirectory, "active-aggregate-reminders.json");
+var databasePath = Path.Combine(dataDirectory, "active-aggregate.db");
 
-File.Delete(stateFile);
-File.Delete(reminderFile);
+File.Delete(databasePath);
 
 var codec = new ExamAttemptSnapshotCodec();
-var store = new JsonFileAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(stateFile, codec);
-var reminderStore = new JsonFileDurableReminderStore<Guid, ExamAttemptCommand>(reminderFile);
+var store = new SqliteAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(databasePath, codec);
+var reminderStore = new SqliteDurableReminderStore<Guid, ExamAttemptCommand>(databasePath);
+await store.InitializeAsync();
+await reminderStore.InitializeAsync();
 var reminderScheduler = new ExamAttemptExpirationReminderScheduler(reminderStore);
 
 await using var dispatcher = new ActiveAggregateDispatcher<ExamAttempt, Guid, ExamAttemptCommand>(
@@ -51,29 +51,25 @@ var plan = ExamFormSnapshot.Create(
 
 var attemptId = Guid.NewGuid();
 var candidateId = Guid.NewGuid();
-var startedAt = DateTimeOffset.UtcNow;
 var startReceipt = await dispatcher.DispatchAsync(
-    AggregateCommandEnvelope<Guid, ExamAttemptCommand>.Create(
+    new UnstampedAggregateCommand<Guid, ExamAttemptCommand>(
         attemptId,
         new StartExamAttempt(candidateId, plan),
-        acceptedAtUtc: startedAt,
-        expectedVersion: 0));
+        ExpectedVersion: 0));
 
 var answerMessageId = Guid.NewGuid();
-var answerEnvelope = AggregateCommandEnvelope<Guid, ExamAttemptCommand>.Create(
+var answerCommand = new UnstampedAggregateCommand<Guid, ExamAttemptCommand>(
     attemptId,
     new RecordAnswer(questionId, correctOptionId),
-    messageId: answerMessageId,
-    acceptedAtUtc: startedAt.AddSeconds(1));
+    MessageId: answerMessageId);
 
-var answerReceipt = await dispatcher.DispatchAsync(answerEnvelope);
-var duplicateReceipt = await dispatcher.DispatchAsync(answerEnvelope);
+var answerReceipt = await dispatcher.DispatchAsync(answerCommand);
+var duplicateReceipt = await dispatcher.DispatchAsync(answerCommand);
 var submitReceipt = await dispatcher.DispatchAsync(
-    AggregateCommandEnvelope<Guid, ExamAttemptCommand>.Create(
+    new UnstampedAggregateCommand<Guid, ExamAttemptCommand>(
         attemptId,
         new SubmitExamAttempt(),
-        acceptedAtUtc: startedAt.AddSeconds(2),
-        expectedVersion: answerReceipt.ResultingVersion));
+        ExpectedVersion: answerReceipt.ResultingVersion));
 
 await outboxProcessor.ProcessPendingAsync();
 var readModel = projector.Find(attemptId)
@@ -99,14 +95,12 @@ var shortPlan = ExamFormSnapshot.Create(
         shortCorrectOptionId,
         5m)]);
 var expiringAttemptId = Guid.NewGuid();
-var expiringStartedAt = DateTimeOffset.UtcNow;
 
 await dispatcher.DispatchAsync(
-    AggregateCommandEnvelope<Guid, ExamAttemptCommand>.Create(
+    new UnstampedAggregateCommand<Guid, ExamAttemptCommand>(
         expiringAttemptId,
         new StartExamAttempt(Guid.NewGuid(), shortPlan),
-        acceptedAtUtc: expiringStartedAt,
-        expectedVersion: 0));
+        ExpectedVersion: 0));
 
 await outboxProcessor.ProcessPendingAsync();
 await Task.Delay(TimeSpan.FromSeconds(2));

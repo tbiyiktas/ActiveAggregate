@@ -14,7 +14,16 @@ AggregateId            = Actor address
 
 The Domain model remains a normal synchronous object model. Channels, scheduling, activation, passivation, idempotency, persistence and Outbox handling live outside the Domain project.
 
-> Status: experimental reference implementation. The runtime and JSON adapter are suitable for learning, tests and architectural evaluation. The JSON adapter is intentionally single-process and must be replaced for production or multi-node deployment.
+> Status: experimental reference implementation. SQLite is the default persistence path for the runnable sample and production-shaped tests. The JSON adapter is obsolete and retained only as a legacy/demo reference until it can be deleted. Production or multi-node deployment still needs platform routing, rebalancing and operational hardening.
+
+## Documentation
+
+| Document | Version | Role |
+|---|---:|---|
+| [`docs/Makale.md`](docs/Makale.md) | 1.4 | Active Turkish reference article for the model and codebase alignment |
+| [`docs/ADR-001.md`](docs/ADR-001.md) | 2.1 | Accepted architectural decision record |
+| [`docs/production-adapter-design.md`](docs/production-adapter-design.md) | 1.1 | Production persistence, ownership and reminder adapter design |
+| [`docs/archive/`](docs/archive/) | n/a | Historical article drafts kept for traceability |
 
 ## What is implemented
 
@@ -24,17 +33,18 @@ The Domain model remains a normal synchronous object model. Channels, scheduling
 - Trusted `AggregateCommandContext` with `AcceptedAtUtc`
 - Expected-version checks
 - State-based snapshot persistence
-- Atomic state + Outbox + Processed Message file commit
+- Atomic state + Outbox + Processed Message commit
 - `MessageId` idempotency and payload-conflict detection
 - Idle actor passivation
 - Runtime mailbox metrics, rates and `ActivitySource` tracing hook
+- Optional aggregate ownership lease gate for multi-owner deployments
 - Retryable Outbox processor
 - Durable reminder scheduling through Outbox handlers
-- Durable reminders routed back through the same mailbox
+- Durable reminders claimed with leases and routed back through the same mailbox
 - CQRS projection example
 - `ExamAttempt` Aggregate example
 - `ExamAttemptLifecycleProcess` Process Manager example
-- Domain, runtime, persistence and reminder tests
+- Domain, runtime, persistence, SQLite and reminder tests
 - GitHub Actions build/test/sample workflow
 
 ## Project structure
@@ -46,7 +56,9 @@ src/
 ├── ActiveAggregate.Runtime
 │   └── Keyed mailboxes, virtual lifecycle, dispatcher, Outbox processor and reminder worker
 ├── ActiveAggregate.Persistence.Json
-│   └── Dependency-free atomic snapshot/outbox/idempotency reference adapter
+│   └── Obsolete dependency-free legacy/demo adapter
+├── ActiveAggregate.Persistence.Sqlite
+│   └── Transactional SQLite snapshot/outbox/idempotency/reminder/ownership adapter
 ├── ActiveAggregate.Examples.ExamAttempt.Domain
 │   └── ExamAttempt Aggregate, Process Manager, AttemptQuestion Entity, commands and events
 ├── ActiveAggregate.Examples.ExamAttempt.Infrastructure
@@ -61,6 +73,8 @@ tests/
     ├── Atomic persistence/idempotency tests
     └── Durable reminder tests
 ```
+
+`ActiveAggregate.Persistence.Sqlite` is the default persistence adapter. It implements the runtime persistence contract with transactional SQLite tables for aggregate snapshots, Outbox rows, processed-message receipts, durable reminder claims and aggregate ownership leases.
 
 ## Requirements
 
@@ -99,11 +113,11 @@ ExamAttempt Aggregate Root
     ├── synchronous invariant checks
     └── Domain Events
     ↓
-JsonFileAtomicAggregateStore
+SqliteAtomicAggregateStore
     ├── Aggregate snapshot
     ├── Outbox messages
     └── Processed Message receipt
-    ↓ atomic file replacement
+    ↓ SQLite transaction
 OutboxProcessor
     ├── CQRS Outbox Projector
     └── Expiration Reminder Scheduler
@@ -111,7 +125,9 @@ OutboxProcessor
 ExamAttemptReadModel
 ```
 
-The included projection is intentionally in-memory and demonstrates CQRS message flow. A production read model must persist projection state and checkpoints.
+The console sample uses `SqliteAtomicAggregateStore` and `SqliteDurableReminderStore`.
+
+The included projection supports in-memory operation and an optional SQLite read-model store for restartable sample projections. A production read model should persist projection state and checkpoints in its own database.
 
 The sample demonstrates:
 
@@ -127,18 +143,29 @@ The sample demonstrates:
 
 | Axiom | Implementation |
 |---|---|
-| Single ownership | One `ActorCell` per active Aggregate key |
+| Single ownership | One `ActorCell` per active Aggregate key, with optional external ownership lease |
 | Single entry point | `ICommandDispatcher.DispatchAsync` |
 | Sequential processing | Single-reader bounded channel per Aggregate |
 | Synchronous interior | `AttemptQuestion` is a normal child Entity with internal mutation |
 | Identity references | ExamAttempt stores IDs and snapshot state, not other Aggregate references |
-| Atomic message | JSON adapter commits state, Outbox and Processed Message in one replacement |
+| Atomic message | SQLite adapter commits state, Outbox and Processed Message atomically |
 | At-least-once/idempotency | Durable `MessageId` receipt plus payload hash |
 | Virtual lifecycle | Idle actor cells are passivated and later recreated |
 | No external I/O in turn | Domain handlers contain only synchronous business logic |
 | Query separation | `OutboxProcessor` drives `ExamAttemptOutboxProjector` to build `ExamAttemptReadModel` |
 
 See [`docs/ADR-001.md`](docs/ADR-001.md).
+
+## Obsolete JSON Adapter
+
+The included `JsonFileAtomicAggregateStore`, `JsonFileDurableReminderStore`, `JsonPersistenceOptions`, and `JsonFileExamAttemptReadModelStore` are marked obsolete. They are retained only to keep legacy behavior testable before deletion and are **not** the default path:
+
+- **Single-file lock**: The actor runtime executes different Aggregate identities concurrently. The JSON adapter serializes all durable commits through one process-local file lock. This intentional bottleneck ensures atomicity for learning purposes.
+- **Throughput ceiling**: Expected throughput is limited by disk I/O (typically 100s–1000s commands/sec on local drives, depending on aggregate state size and domain event volume).
+- **Single process**: The JSON adapter is protected by a process-local file lock and must not be used for multi-node work.
+- **No horizontal scaling**: The single JSON file and in-process scheduler cannot be shared across multiple nodes.
+
+For production or multi-node use, implement `IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand>` with a transactional database adapter. See [`docs/production-adapter-design.md`](docs/production-adapter-design.md). The included SQLite adapter is a tested reference for the database transaction, reminder claim and aggregate ownership lease shape, not a full cluster router.
 
 ## Scalability model
 
@@ -160,7 +187,7 @@ The runtime exposes an in-process snapshot for active actor count, pending mailb
 
 ## Production adapter checklist
 
-The JSON adapter deliberately avoids a database dependency. A production implementation should provide:
+The SQLite adapter stays intentionally small. A production implementation should provide:
 
 - transactional database persistence
 - unique constraint on `MessageId`
@@ -169,7 +196,7 @@ The JSON adapter deliberately avoids a database dependency. A production impleme
 - distributed partition ownership by Aggregate address
 - durable broker or Inbox
 - retry/dead-letter policy
-- cross-process reminder claiming
+- cross-process reminder claiming and lease renewal
 - OpenTelemetry tracing and metrics
 - tenant-aware routing where applicable
 

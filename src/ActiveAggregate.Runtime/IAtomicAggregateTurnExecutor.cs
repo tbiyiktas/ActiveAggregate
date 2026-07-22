@@ -6,7 +6,7 @@ namespace ActiveAggregate.Runtime;
 /// Persistence boundary that atomically stores aggregate state, outbox events and the
 /// processed-message receipt for one command.
 /// </summary>
-public interface IAtomicAggregateStore<TAggregate, TId, TCommand>
+public interface IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand>
     where TAggregate : ActiveAggregateRoot<TId, TCommand>
     where TId : notnull
     where TCommand : notnull

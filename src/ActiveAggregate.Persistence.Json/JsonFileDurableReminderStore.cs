@@ -7,6 +7,7 @@ namespace ActiveAggregate.Persistence.Json;
 /// Single-process JSON-backed durable reminder store for the sample runtime.
 /// The file is trusted application data; command type names are not accepted from untrusted input.
 /// </summary>
+[Obsolete("JSON file reminder persistence is legacy/demo-only. Use ActiveAggregate.Persistence.Sqlite.SqliteDurableReminderStore instead.")]
 public sealed class JsonFileDurableReminderStore<TId, TCommand> :
     IDurableReminderStore<TId, TCommand>
     where TId : notnull
@@ -41,6 +42,7 @@ public sealed class JsonFileDurableReminderStore<TId, TCommand> :
             var document = await ReadAsync(cancellationToken).ConfigureAwait(false);
             var commandType = reminder.Command.GetType().AssemblyQualifiedName
                 ?? throw new InvalidOperationException("Reminder command type has no assembly-qualified name.");
+            document.Reminders.TryGetValue(reminder.ReminderId.ToString("N"), out var existing);
 
             document.Reminders[reminder.ReminderId.ToString("N")] = new JsonReminderEntry(
                 reminder.ReminderId,
@@ -50,7 +52,9 @@ public sealed class JsonFileDurableReminderStore<TId, TCommand> :
                 reminder.MessageId,
                 reminder.DueAtUtc,
                 reminder.CorrelationId,
-                null);
+                existing?.CompletedAtUtc,
+                existing?.ClaimedBy,
+                existing?.ClaimedUntilUtc);
 
             await WriteAsync(document, cancellationToken).ConfigureAwait(false);
         }
@@ -88,11 +92,65 @@ public sealed class JsonFileDurableReminderStore<TId, TCommand> :
         }
     }
 
-    public async Task MarkCompletedAsync(
+    public async Task<IReadOnlyList<DurableReminder<TId, TCommand>>> ClaimDueAsync(
+        DateTimeOffset nowUtc,
+        DateTimeOffset claimUntilUtc,
+        string claimOwner,
+        int maximumCount = 100,
+        CancellationToken cancellationToken = default)
+    {
+        if (maximumCount <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maximumCount));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(claimOwner);
+
+        if (claimUntilUtc <= nowUtc)
+        {
+            throw new ArgumentOutOfRangeException(nameof(claimUntilUtc));
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            var document = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            var claimedEntries = document.Reminders.Values
+                .Where(reminder =>
+                    reminder.CompletedAtUtc is null &&
+                    reminder.DueAtUtc <= nowUtc &&
+                    (reminder.ClaimedUntilUtc is null || reminder.ClaimedUntilUtc <= nowUtc))
+                .OrderBy(reminder => reminder.DueAtUtc)
+                .Take(maximumCount)
+                .ToArray();
+
+            foreach (var reminder in claimedEntries)
+            {
+                reminder.ClaimedBy = claimOwner;
+                reminder.ClaimedUntilUtc = claimUntilUtc;
+            }
+
+            if (claimedEntries.Length > 0)
+            {
+                await WriteAsync(document, cancellationToken).ConfigureAwait(false);
+            }
+
+            return claimedEntries.Select(ToReminder).ToArray();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> MarkCompletedAsync(
         Guid reminderId,
+        string claimOwner,
         DateTimeOffset completedAtUtc,
         CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(claimOwner);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
@@ -102,9 +160,53 @@ public sealed class JsonFileDurableReminderStore<TId, TCommand> :
 
             if (document.Reminders.TryGetValue(key, out var reminder))
             {
+                if (!StringComparer.Ordinal.Equals(reminder.ClaimedBy, claimOwner) ||
+                    reminder.ClaimedUntilUtc is null ||
+                    reminder.ClaimedUntilUtc <= completedAtUtc ||
+                    reminder.CompletedAtUtc is not null)
+                {
+                    return false;
+                }
+
                 reminder.CompletedAtUtc = completedAtUtc;
+                reminder.ClaimedBy = null;
+                reminder.ClaimedUntilUtc = null;
                 await WriteAsync(document, cancellationToken).ConfigureAwait(false);
+                return true;
             }
+
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> ReleaseClaimAsync(
+        Guid reminderId,
+        string claimOwner,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(claimOwner);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            var document = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            var key = reminderId.ToString("N");
+
+            if (!document.Reminders.TryGetValue(key, out var reminder) ||
+                !StringComparer.Ordinal.Equals(reminder.ClaimedBy, claimOwner) ||
+                reminder.CompletedAtUtc is not null)
+            {
+                return false;
+            }
+
+            reminder.ClaimedBy = null;
+            reminder.ClaimedUntilUtc = null;
+            await WriteAsync(document, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         finally
         {

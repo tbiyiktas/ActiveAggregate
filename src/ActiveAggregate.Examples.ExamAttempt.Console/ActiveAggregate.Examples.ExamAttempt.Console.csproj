@@ -6,7 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../ActiveAggregate.Runtime/ActiveAggregate.Runtime.csproj" />
-    <ProjectReference Include="../ActiveAggregate.Persistence.Json/ActiveAggregate.Persistence.Json.csproj" />
+    <ProjectReference Include="../ActiveAggregate.Persistence.Sqlite/ActiveAggregate.Persistence.Sqlite.csproj" />
     <ProjectReference Include="../ActiveAggregate.Examples.ExamAttempt.Domain/ActiveAggregate.Examples.ExamAttempt.Domain.csproj" />
     <ProjectReference Include="../ActiveAggregate.Examples.ExamAttempt.Infrastructure/ActiveAggregate.Examples.ExamAttempt.Infrastructure.csproj" />
   </ItemGroup>

@@ -5,6 +5,7 @@ public sealed record OutboxMessageRecord(
     string AggregateType,
     string AggregateKey,
     string EventType,
+    int SchemaVersion,
     string Payload,
     DateTimeOffset OccurredAtUtc,
     DateTimeOffset CreatedAtUtc,

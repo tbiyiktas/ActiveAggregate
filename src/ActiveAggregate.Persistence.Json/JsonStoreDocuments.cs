@@ -2,6 +2,12 @@ namespace ActiveAggregate.Persistence.Json;
 
 internal sealed class JsonAggregateStoreDocument
 {
+    /// <summary>
+    /// Schema version for the document structure. Used to detect and handle migrations.
+    /// Current version: 1
+    /// </summary>
+    public int SchemaVersion { get; set; } = 1;
+
     public Dictionary<string, JsonAggregateStateEntry> Aggregates { get; set; } =
         new(StringComparer.Ordinal);
 
@@ -103,12 +109,14 @@ internal sealed class JsonOutboxMessageEntry
         string payload,
         DateTimeOffset occurredAtUtc,
         DateTimeOffset createdAtUtc,
-        DateTimeOffset? publishedAtUtc)
+        DateTimeOffset? publishedAtUtc,
+        int schemaVersion = 1)
     {
         Id = id;
         AggregateType = aggregateType;
         AggregateKey = aggregateKey;
         EventType = eventType;
+        SchemaVersion = schemaVersion;
         Payload = payload;
         OccurredAtUtc = occurredAtUtc;
         CreatedAtUtc = createdAtUtc;
@@ -122,6 +130,8 @@ internal sealed class JsonOutboxMessageEntry
     public string AggregateKey { get; set; } = string.Empty;
 
     public string EventType { get; set; } = string.Empty;
+
+    public int SchemaVersion { get; set; } = 1;
 
     public string Payload { get; set; } = string.Empty;
 
@@ -152,7 +162,9 @@ internal sealed class JsonReminderEntry
         Guid messageId,
         DateTimeOffset dueAtUtc,
         string? correlationId,
-        DateTimeOffset? completedAtUtc)
+        DateTimeOffset? completedAtUtc,
+        string? claimedBy = null,
+        DateTimeOffset? claimedUntilUtc = null)
     {
         ReminderId = reminderId;
         AggregateIdPayload = aggregateIdPayload;
@@ -162,6 +174,8 @@ internal sealed class JsonReminderEntry
         DueAtUtc = dueAtUtc;
         CorrelationId = correlationId;
         CompletedAtUtc = completedAtUtc;
+        ClaimedBy = claimedBy;
+        ClaimedUntilUtc = claimedUntilUtc;
     }
 
     public Guid ReminderId { get; set; }
@@ -177,6 +191,10 @@ internal sealed class JsonReminderEntry
     public DateTimeOffset DueAtUtc { get; set; }
 
     public string? CorrelationId { get; set; }
+
+    public string? ClaimedBy { get; set; }
+
+    public DateTimeOffset? ClaimedUntilUtc { get; set; }
 
     public DateTimeOffset? CompletedAtUtc { get; set; }
 }

@@ -8,6 +8,8 @@ public sealed class ActiveAggregateDispatcherOptions
 
     public TimeSpan SweepInterval { get; init; } = TimeSpan.FromSeconds(30);
 
+    public TimeSpan OwnershipLeaseDuration { get; init; } = TimeSpan.FromSeconds(30);
+
     internal void Validate()
     {
         if (MailboxCapacity <= 0)
@@ -23,6 +25,11 @@ public sealed class ActiveAggregateDispatcherOptions
         if (SweepInterval <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(SweepInterval));
+        }
+
+        if (OwnershipLeaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(OwnershipLeaseDuration));
         }
     }
 }

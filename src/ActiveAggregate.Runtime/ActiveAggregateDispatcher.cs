@@ -18,22 +18,26 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
     where TId : notnull
     where TCommand : notnull
 {
-    private readonly IAtomicAggregateStore<TAggregate, TId, TCommand> _store;
+    private readonly IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> _store;
     private readonly Func<TId, TAggregate> _aggregateFactory;
     private readonly Func<TId, string> _keyFormatter;
     private readonly ActiveAggregateDispatcherOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly IAggregateOwnershipStore<TId>? _ownershipStore;
+    private readonly string _ownerId;
     private readonly ConcurrentDictionary<TId, ActorCell> _actors = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _sweeperTask;
     private int _disposed;
 
     public ActiveAggregateDispatcher(
-        IAtomicAggregateStore<TAggregate, TId, TCommand> store,
+        IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> store,
         Func<TId, TAggregate> aggregateFactory,
         Func<TId, string>? keyFormatter = null,
         ActiveAggregateDispatcherOptions? options = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IAggregateOwnershipStore<TId>? ownershipStore = null,
+        string? ownerId = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _aggregateFactory = aggregateFactory ?? throw new ArgumentNullException(nameof(aggregateFactory));
@@ -41,10 +45,68 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
         _options = options ?? new ActiveAggregateDispatcherOptions();
         _options.Validate();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _ownershipStore = ownershipStore;
+        _ownerId = string.IsNullOrWhiteSpace(ownerId)
+            ? $"{Environment.MachineName}:{Guid.NewGuid():N}"
+            : ownerId;
         _sweeperTask = SweepIdleActorsAsync(_shutdown.Token);
     }
 
-    public async Task<CommandReceipt<TId>> DispatchAsync(
+    /// <summary>
+    /// Runtime-stamped dispatch used by application code. <see cref="UnstampedAggregateCommand{TId, TCommand}.MessageId"/>
+    /// is normalized (a fresh Guid is generated when absent). <c>AcceptedAtUtc</c>
+    /// is owned by the runtime and supplied by <see cref="TimeProvider"/>.
+    /// </summary>
+    public Task<CommandReceipt<TId>> DispatchAsync(
+        UnstampedAggregateCommand<TId, TCommand> command,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+
+        var messageId = command.MessageId ?? Guid.NewGuid();
+        var acceptedAtUtc = _timeProvider.GetUtcNow();
+        var envelope = new AggregateCommandEnvelope<TId, TCommand>(
+            command.AggregateId,
+            command.Command,
+            new AggregateCommandContext(
+                messageId,
+                acceptedAtUtc,
+                command.ExpectedVersion,
+                command.CorrelationId,
+                command.CausationId));
+
+        return DispatchAsync(envelope, cancellationToken);
+    }
+
+    /// <summary>
+    /// Trusted internals-only entry used by infrastructure such as the durable
+    /// reminder worker and replay tooling. Application code MUST go through
+    /// <see cref="DispatchAsync(UnstampedAggregateCommand{TId, TCommand}, CancellationToken)"/>.
+    /// </summary>
+    internal Task<CommandReceipt<TId>> DispatchTrustedAsync(
+        TId aggregateId,
+        TCommand command,
+        Guid messageId,
+        DateTimeOffset acceptedAtUtc,
+        string? correlationId = null,
+        string? causationId = null,
+        long? expectedVersion = null)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var envelope = new AggregateCommandEnvelope<TId, TCommand>(
+            aggregateId,
+            command,
+            new AggregateCommandContext(
+                messageId,
+                acceptedAtUtc,
+                expectedVersion,
+                correlationId,
+                causationId));
+
+        return DispatchAsync(envelope, CancellationToken.None);
+    }
+
+    internal async Task<CommandReceipt<TId>> DispatchAsync(
         AggregateCommandEnvelope<TId, TCommand> envelope,
         CancellationToken cancellationToken = default)
     {
@@ -54,12 +116,30 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
         }
         ArgumentNullException.ThrowIfNull(envelope);
 
+        // Cancellation policy:
+        //   * Before being accepted by the mailbox: cancellationToken is honoured
+        //     and no execution occurs.
+        //   * After the mailbox accepts a work item: the command turn is owned by
+        //     the runtime and is bound only to the shutdown token. A caller that
+        //     cancels its own token may stop waiting for the receipt, but must NOT
+        //     assume the turn has been aborted.
         while (true)
         {
             var actor = _actors.GetOrAdd(envelope.AggregateId, CreateActorCell);
             var workItem = new WorkItem(envelope, _timeProvider.GetUtcNow());
 
-            if (await actor.TryEnqueueAsync(workItem, cancellationToken).ConfigureAwait(false))
+            var accepted = false;
+            try
+            {
+                accepted = await actor.TryEnqueueAsync(workItem, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                workItem.TryCancelPendingEnqueue();
+                throw;
+            }
+
+            if (accepted)
             {
                 return await workItem.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -124,8 +204,12 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
         new(
             _store,
             _aggregateFactory,
+            _keyFormatter(aggregateId),
             _options.MailboxCapacity,
             _timeProvider,
+            _ownershipStore,
+            _ownerId,
+            _options.OwnershipLeaseDuration,
             _shutdown.Token);
 
     private async Task SweepIdleActorsAsync(CancellationToken cancellationToken)
@@ -161,15 +245,28 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
 
         public TaskCompletionSource<CommandReceipt<TId>> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void TryCancelPendingEnqueue()
+        {
+            // Caller cancelled before the mailbox accepted the message.
+            // No execution ever happens, so we satisfy the wait without
+            // producing a receipt (the caller treats cancellation as the
+            // end of the call).
+            Completion.TrySetCanceled();
+        }
     }
 
     private sealed class ActorCell
     {
-        private readonly IAtomicAggregateStore<TAggregate, TId, TCommand> _store;
+        private readonly IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> _store;
         private readonly Func<TId, TAggregate> _aggregateFactory;
+        private readonly string _aggregateKey;
         private readonly Channel<WorkItem> _mailbox;
         private readonly ConcurrentQueue<DateTimeOffset> _pendingSince = new();
         private readonly TimeProvider _timeProvider;
+        private readonly IAggregateOwnershipStore<TId>? _ownershipStore;
+        private readonly string _ownerId;
+        private readonly TimeSpan _ownershipLeaseDuration;
         private readonly CancellationToken _shutdownToken;
         private readonly object _lifecycleGate = new();
         private int _accepting = 1;
@@ -181,15 +278,23 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
         private long _lastActivityUtcTicks;
 
         public ActorCell(
-            IAtomicAggregateStore<TAggregate, TId, TCommand> store,
+            IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand> store,
             Func<TId, TAggregate> aggregateFactory,
+            string aggregateKey,
             int mailboxCapacity,
             TimeProvider timeProvider,
+            IAggregateOwnershipStore<TId>? ownershipStore,
+            string ownerId,
+            TimeSpan ownershipLeaseDuration,
             CancellationToken shutdownToken)
         {
             _store = store;
             _aggregateFactory = aggregateFactory;
+            _aggregateKey = aggregateKey;
             _timeProvider = timeProvider;
+            _ownershipStore = ownershipStore;
+            _ownerId = ownerId;
+            _ownershipLeaseDuration = ownershipLeaseDuration;
             _shutdownToken = shutdownToken;
             _lastActivityUtcTicks = timeProvider.GetUtcNow().UtcDateTime.Ticks;
             _mailbox = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(mailboxCapacity)
@@ -317,35 +422,55 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
                     activity?.SetTag("activeaggregate.command_type", workItem.Envelope.Command.GetType().FullName);
                     activity?.SetTag("activeaggregate.message_id", workItem.Envelope.Context.MessageId.ToString("N"));
 
+                    CommandReceipt<TId>? receipt = null;
+                    var exceptionMessage = (string?)null;
+
                     try
                     {
-                        var receipt = await _store.ExecuteAsync(
-                            workItem.Envelope,
-                            _aggregateFactory,
-                            _shutdownToken).ConfigureAwait(false);
-                        workItem.Completion.TrySetResult(receipt);
+                        receipt = await ExecuteOwnedAsync(workItem, activity).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
+                    {
+                        // Shutdown-driven cancellation: propagate to caller.
+                        workItem.Completion.TrySetCanceled(_shutdownToken);
+                        activity?.SetStatus(ActivityStatusCode.Error, "Dispatcher shutdown");
+                        ReleaseMetricsAndPendingSince();
+                        return;
+                    }
+                    catch (Exception handlerException)
+                    {
+                        // Persistence is transactional; if ExecuteAsync threw, the
+                        // store did not commit. Convert to a controlled failure
+                        // receipt and keep the mailbox alive.
+                        activity?.SetStatus(ActivityStatusCode.Error, handlerException.Message);
+                        receipt = BuildExecutionFailureReceipt(workItem, handlerException);
+                        exceptionMessage = handlerException.Message;
+                    }
+
+                    // The caller may have cancelled its own token after enqueue.
+                    // We still must complete the underlying TCS to release resources.
+                    if (workItem.Completion.TrySetResult(receipt))
+                    {
                         activity?.SetTag("activeaggregate.success", receipt.IsSuccess);
                         activity?.SetTag("activeaggregate.duplicate", receipt.IsDuplicate);
-                        if (!receipt.IsSuccess)
+                        if (!receipt.IsSuccess && exceptionMessage is null)
                         {
                             activity?.SetStatus(ActivityStatusCode.Error, receipt.ErrorCode);
                         }
                     }
-                    catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
+
+                    Interlocked.Decrement(ref _pendingMessages);
+                    Interlocked.Increment(ref _processedMessages);
+                    var elapsed = Stopwatch.GetElapsedTime(processingStarted);
+                    Interlocked.Add(ref _totalProcessingTicks, elapsed.Ticks);
+                    _pendingSince.TryDequeue(out _);
+                    Touch();
+
+                    void ReleaseMetricsAndPendingSince()
                     {
-                        workItem.Completion.TrySetCanceled(_shutdownToken);
-                        activity?.SetStatus(ActivityStatusCode.Error, "Dispatcher shutdown");
-                    }
-                    catch (Exception exception)
-                    {
-                        workItem.Completion.TrySetException(exception);
-                        activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
-                    }
-                    finally
-                    {
-                        var elapsed = Stopwatch.GetElapsedTime(processingStarted);
                         Interlocked.Decrement(ref _pendingMessages);
                         Interlocked.Increment(ref _processedMessages);
+                        var elapsed = Stopwatch.GetElapsedTime(processingStarted);
                         Interlocked.Add(ref _totalProcessingTicks, elapsed.Ticks);
                         _pendingSince.TryDequeue(out _);
                         Touch();
@@ -361,6 +486,64 @@ public sealed class ActiveAggregateDispatcher<TAggregate, TId, TCommand> :
                     workItem.Completion.TrySetCanceled(_shutdownToken);
                 }
             }
+        }
+
+        private CommandReceipt<TId> BuildExecutionFailureReceipt(
+            WorkItem workItem,
+            Exception handlerException)
+        {
+            // We do not echo the exception message or stack to the caller in the
+            // receipt; structured logging and the activity span keep that detail.
+            return new CommandReceipt<TId>(
+                workItem.Envelope.Context.MessageId,
+                workItem.Envelope.AggregateId,
+                IsSuccess: false,
+                IsDuplicate: false,
+                ErrorCode: "Aggregate.ExecutionFailed",
+                ErrorMessage: "Aggregate handler threw an unhandled exception. See server logs.",
+                ResultingVersion: null,
+                CompletedAtUtc: _timeProvider.GetUtcNow());
+        }
+
+        private async Task<CommandReceipt<TId>> ExecuteOwnedAsync(
+            WorkItem workItem,
+            Activity? activity)
+        {
+            if (_ownershipStore != null)
+            {
+                var nowUtc = _timeProvider.GetUtcNow();
+                var lease = await _ownershipStore.TryAcquireAsync(
+                        workItem.Envelope.AggregateId,
+                        _aggregateKey,
+                        _ownerId,
+                        nowUtc,
+                        nowUtc.Add(_ownershipLeaseDuration),
+                        _shutdownToken)
+                    .ConfigureAwait(false);
+
+                if (lease == null)
+                {
+                    activity?.SetTag("activeaggregate.ownership_acquired", false);
+                    return new CommandReceipt<TId>(
+                        workItem.Envelope.Context.MessageId,
+                        workItem.Envelope.AggregateId,
+                        IsSuccess: false,
+                        IsDuplicate: false,
+                        ErrorCode: "Aggregate.NotOwned",
+                        ErrorMessage: "Aggregate ownership lease is held by another runtime owner.",
+                        ResultingVersion: null,
+                        CompletedAtUtc: _timeProvider.GetUtcNow());
+                }
+
+                activity?.SetTag("activeaggregate.ownership_acquired", true);
+                activity?.SetTag("activeaggregate.ownership_fencing_token", lease.FencingToken);
+            }
+
+            return await _store.ExecuteAsync(
+                    workItem.Envelope,
+                    _aggregateFactory,
+                    _shutdownToken)
+                .ConfigureAwait(false);
         }
 
         private void Touch() =>

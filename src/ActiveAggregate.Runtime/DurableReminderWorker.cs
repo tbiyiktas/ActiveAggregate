@@ -12,6 +12,8 @@ public sealed class DurableReminderWorker<TId, TCommand> : IAsyncDisposable
     private readonly ICommandDispatcher<TId, TCommand> _dispatcher;
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _pollInterval;
+    private readonly TimeSpan _claimLeaseDuration;
+    private readonly string _claimOwner;
     private readonly Action<Exception>? _onError;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _workerTask;
@@ -22,17 +24,28 @@ public sealed class DurableReminderWorker<TId, TCommand> : IAsyncDisposable
         ICommandDispatcher<TId, TCommand> dispatcher,
         TimeSpan? pollInterval = null,
         TimeProvider? timeProvider = null,
-        Action<Exception>? onError = null)
+        Action<Exception>? onError = null,
+        TimeSpan? claimLeaseDuration = null,
+        string? claimOwner = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _pollInterval = pollInterval ?? TimeSpan.FromSeconds(1);
+        _claimLeaseDuration = claimLeaseDuration ?? TimeSpan.FromSeconds(30);
+        _claimOwner = string.IsNullOrWhiteSpace(claimOwner)
+            ? $"{Environment.MachineName}:{Guid.NewGuid():N}"
+            : claimOwner;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _onError = onError;
 
         if (_pollInterval <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(pollInterval));
+        }
+
+        if (_claimLeaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(claimLeaseDuration));
         }
 
         _workerTask = RunAsync(_shutdown.Token);
@@ -83,27 +96,55 @@ public sealed class DurableReminderWorker<TId, TCommand> : IAsyncDisposable
     private async Task ProcessDueRemindersAsync(CancellationToken cancellationToken)
     {
         var now = _timeProvider.GetUtcNow();
-        var reminders = await _store.ReadDueAsync(now, cancellationToken: cancellationToken)
+        var reminders = await _store.ClaimDueAsync(
+                now,
+                now.Add(_claimLeaseDuration),
+                _claimOwner,
+                cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
         foreach (var reminder in reminders)
         {
-            var envelope = AggregateCommandEnvelope<TId, TCommand>.Create(
-                reminder.AggregateId,
-                reminder.Command,
-                reminder.MessageId,
-                now,
-                correlationId: reminder.CorrelationId,
-                causationId: reminder.ReminderId.ToString("N"));
-
-            var receipt = await _dispatcher.DispatchAsync(envelope, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (receipt.IsSuccess || receipt.IsDuplicate)
+            try
             {
-                await _store.MarkCompletedAsync(
+                var command = new UnstampedAggregateCommand<TId, TCommand>(
+                    reminder.AggregateId,
+                    reminder.Command,
+                    MessageId: reminder.MessageId,
+                    CorrelationId: reminder.CorrelationId,
+                    CausationId: reminder.ReminderId.ToString("N"));
+
+                var receipt = await _dispatcher.DispatchAsync(command, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (receipt.IsSuccess || receipt.IsDuplicate)
+                {
+                    await _store.MarkCompletedAsync(
+                            reminder.ReminderId,
+                            _claimOwner,
+                            _timeProvider.GetUtcNow(),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await _store.ReleaseClaimAsync(
+                            reminder.ReminderId,
+                            _claimOwner,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _onError?.Invoke(exception);
+                await _store.ReleaseClaimAsync(
                         reminder.ReminderId,
-                        _timeProvider.GetUtcNow(),
+                        _claimOwner,
                         cancellationToken)
                     .ConfigureAwait(false);
             }

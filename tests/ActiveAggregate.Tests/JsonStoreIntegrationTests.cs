@@ -6,6 +6,7 @@ using ActiveAggregate.Runtime;
 
 namespace ActiveAggregate.Tests;
 
+#pragma warning disable CS0618
 public sealed class JsonStoreIntegrationTests
 {
     [Fact]
@@ -128,7 +129,7 @@ public sealed class JsonStoreIntegrationTests
     }
 
     private static ActiveAggregateDispatcher<ExamAttempt, Guid, ExamAttemptCommand> CreateDispatcher(
-        IAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand> store,
+        IAtomicAggregateTurnExecutor<ExamAttempt, Guid, ExamAttemptCommand> store,
         ExamAttemptSnapshotCodec codec)
     {
         return new ActiveAggregateDispatcher<ExamAttempt, Guid, ExamAttemptCommand>(
@@ -150,3 +151,4 @@ public sealed class JsonStoreIntegrationTests
         return path;
     }
 }
+#pragma warning restore CS0618

@@ -6,14 +6,16 @@ using ActiveAggregate.Runtime;
 
 namespace ActiveAggregate.Persistence.Json;
 
+#pragma warning disable CS0618
 /// <summary>
 /// A dependency-free, single-process durable store for the reference implementation.
 /// It persists aggregate snapshot, outbox records and processed-message receipt in one
 /// atomic file replacement. Replace this adapter with a database implementation in production.
 /// See docs/production-adapter-design.md for the production transaction shape.
 /// </summary>
+[Obsolete("JSON file persistence is legacy/demo-only. Use ActiveAggregate.Persistence.Sqlite.SqliteAtomicAggregateStore instead.")]
 public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
-    IAtomicAggregateStore<TAggregate, TId, TCommand>
+    IAtomicAggregateTurnExecutor<TAggregate, TId, TCommand>
     where TAggregate : ActiveAggregateRoot<TId, TCommand>
     where TId : notnull
     where TCommand : notnull
@@ -23,12 +25,15 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly SemaphoreSlim _gate;
     private readonly TimeProvider _timeProvider;
+    private readonly JsonPersistenceOptions _options;
+    private long _commandCount;
 
     public JsonFileAtomicAggregateStore(
         string filePath,
         IAggregateSnapshotCodec<TAggregate, TId> codec,
         JsonSerializerOptions? jsonOptions = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        JsonPersistenceOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         _filePath = Path.GetFullPath(filePath);
@@ -39,6 +44,8 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
             WriteIndented = true
         };
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _options = options ?? new JsonPersistenceOptions();
+        _commandCount = 0;
     }
 
     public async Task<CommandReceipt<TId>> ExecuteAsync(
@@ -100,9 +107,7 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
 
                 foreach (var domainEvent in events)
                 {
-                    var eventType = domainEvent.GetType().AssemblyQualifiedName
-                        ?? domainEvent.GetType().FullName
-                        ?? domainEvent.GetType().Name;
+                    var eventType = GetEventTypeName(domainEvent);
 
                     document.OutboxMessages.Add(new JsonOutboxMessageEntry(
                         domainEvent.EventId,
@@ -113,8 +118,9 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
                         domainEvent.OccurredAtUtc,
                         completedAtUtc,
                         null));
-                }
-            }
+    }
+}
+#pragma warning restore CS0618
 
             var processedEntry = new JsonProcessedMessageEntry(
                 envelope.Context.MessageId,
@@ -128,6 +134,16 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
                 completedAtUtc);
 
             document.ProcessedMessages[messageKey] = processedEntry;
+
+            // Trigger compaction if command count threshold is reached
+            _commandCount++;
+            if (_options.CompactAfterCommandCount > 0 &&
+                _commandCount >= _options.CompactAfterCommandCount)
+            {
+                Compact(document, completedAtUtc);
+                _commandCount = 0;
+            }
+
             await WriteDocumentAtomicallyAsync(document, cancellationToken).ConfigureAwait(false);
 
             return ToReceipt(envelope.AggregateId, processedEntry, isDuplicate: false);
@@ -181,6 +197,7 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
                     message.AggregateType,
                     message.AggregateKey,
                     message.EventType,
+                    message.SchemaVersion,
                     message.Payload,
                     message.OccurredAtUtc,
                     message.CreatedAtUtc,
@@ -257,6 +274,29 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
 
+    private string GetEventTypeName(IDomainEvent domainEvent)
+    {
+        var eventType = domainEvent.GetType();
+
+        // Check if the event type implements stable IIntegrationEventType
+        if (typeof(IIntegrationEventType).IsAssignableFrom(eventType))
+        {
+            var property = eventType.GetProperty(
+                "TypeName",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
+
+            if (property?.PropertyType == typeof(string))
+            {
+                return (string)property.GetValue(null)!;
+            }
+        }
+
+        // Fallback for events without stable type names
+        return eventType.AssemblyQualifiedName
+            ?? eventType.FullName
+            ?? eventType.Name;
+    }
+
     private async Task<JsonAggregateStoreDocument> ReadDocumentAsync(CancellationToken cancellationToken)
     {
         if (!File.Exists(_filePath))
@@ -272,12 +312,45 @@ public sealed class JsonFileAtomicAggregateStore<TAggregate, TId, TCommand> :
             4096,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-        return await JsonSerializer.DeserializeAsync<JsonAggregateStoreDocument>(
+        var document = await JsonSerializer.DeserializeAsync<JsonAggregateStoreDocument>(
                 stream,
                 _jsonOptions,
                 cancellationToken)
             .ConfigureAwait(false)
             ?? new JsonAggregateStoreDocument();
+
+        // Validate schema version matches current implementation
+        const int CurrentSchemaVersion = 1;
+        if (document.SchemaVersion != CurrentSchemaVersion)
+        {
+            throw new InvalidOperationException(
+                $"Unsupported persistence schema version {document.SchemaVersion}. " +
+                $"Expected version {CurrentSchemaVersion}. " +
+                $"Schema migrations are not yet implemented.");
+        }
+
+        return document;
+    }
+
+    private void Compact(JsonAggregateStoreDocument document, DateTimeOffset now)
+    {
+        // Remove published outbox messages older than retention period
+        document.OutboxMessages.RemoveAll(
+            message =>
+                message.PublishedAtUtc.HasValue &&
+                message.PublishedAtUtc < now - _options.PublishedOutboxRetention);
+
+        // Remove processed messages older than retention period
+        var expiredProcessedKeys = document.ProcessedMessages
+            .Where(pair =>
+                pair.Value.ProcessedAtUtc < now - _options.ProcessedMessageRetention)
+            .Select(pair => pair.Key)
+            .ToArray();
+
+        foreach (var key in expiredProcessedKeys)
+        {
+            document.ProcessedMessages.Remove(key);
+        }
     }
 
     private async Task WriteDocumentAtomicallyAsync(

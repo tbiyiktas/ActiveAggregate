@@ -1,6 +1,7 @@
 using ActiveAggregate.Examples.ExamAttempt.Domain;
 using ActiveAggregate.Examples.ExamAttempt.Infrastructure;
 using ActiveAggregate.Persistence.Json;
+using ActiveAggregate.Persistence.Sqlite;
 using ActiveAggregate.Runtime;
 using Xunit;
 
@@ -17,11 +18,13 @@ public sealed class DurableReminderTests
         try
         {
             var codec = new ExamAttemptSnapshotCodec();
-            var store = new JsonFileAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(
-                Path.Combine(directory, "store.json"),
+            var databasePath = Path.Combine(directory, "store.db");
+            var store = new SqliteAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(
+                databasePath,
                 codec);
-            var reminderStore = new JsonFileDurableReminderStore<Guid, ExamAttemptCommand>(
-                Path.Combine(directory, "reminders.json"));
+            var reminderStore = new SqliteDurableReminderStore<Guid, ExamAttemptCommand>(databasePath);
+            await store.InitializeAsync();
+            await reminderStore.InitializeAsync();
             var reminderScheduler = new ExamAttemptExpirationReminderScheduler(reminderStore);
             await using var dispatcher = new ActiveAggregateDispatcher<ExamAttempt, Guid, ExamAttemptCommand>(
                 store,
@@ -33,11 +36,6 @@ public sealed class DurableReminderTests
                     IdleTimeout = TimeSpan.FromSeconds(10),
                     SweepInterval = TimeSpan.FromSeconds(1)
                 });
-            await using var worker = new DurableReminderWorker<Guid, ExamAttemptCommand>(
-                reminderStore,
-                dispatcher,
-                TimeSpan.FromMilliseconds(20));
-
             var option1 = Guid.NewGuid();
             var option2 = Guid.NewGuid();
             var plan = ExamFormSnapshot.Create(
@@ -61,6 +59,11 @@ public sealed class DurableReminderTests
 
             var scheduledReminders = await reminderStore.ReadDueAsync(startedAt.AddSeconds(1));
             Assert.Single(scheduledReminders);
+
+            await using var worker = new DurableReminderWorker<Guid, ExamAttemptCommand>(
+                reminderStore,
+                dispatcher,
+                TimeSpan.FromMilliseconds(20));
 
             ExamAttempt? restored = null;
             var timeoutAt = DateTimeOffset.UtcNow.AddSeconds(3);
@@ -93,11 +96,13 @@ public sealed class DurableReminderTests
         try
         {
             var codec = new ExamAttemptSnapshotCodec();
-            var store = new JsonFileAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(
-                Path.Combine(directory, "store.json"),
+            var databasePath = Path.Combine(directory, "store.db");
+            var store = new SqliteAtomicAggregateStore<ExamAttempt, Guid, ExamAttemptCommand>(
+                databasePath,
                 codec);
-            var reminderStore = new JsonFileDurableReminderStore<Guid, ExamAttemptCommand>(
-                Path.Combine(directory, "reminders.json"));
+            var reminderStore = new SqliteDurableReminderStore<Guid, ExamAttemptCommand>(databasePath);
+            await store.InitializeAsync();
+            await reminderStore.InitializeAsync();
             await using var dispatcher = new ActiveAggregateDispatcher<ExamAttempt, Guid, ExamAttemptCommand>(
                 store,
                 id => new ExamAttempt(id),
@@ -136,6 +141,109 @@ public sealed class DurableReminderTests
         }
     }
 
+    [Fact]
+    public async Task Claim_lease_prevents_double_dispatch_across_workers()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "active-aggregate-reminders", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+
+        try
+        {
+            var reminderStore = new SqliteDurableReminderStore<Guid, string>(
+                Path.Combine(directory, "reminders.db"));
+            await reminderStore.InitializeAsync();
+            var dispatcher = new ProbeDispatcher(delay: TimeSpan.FromMilliseconds(120));
+            var reminder = new DurableReminder<Guid, string>(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "expire",
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMilliseconds(-10),
+                "probe");
+            await reminderStore.UpsertAsync(reminder);
+
+            await using var worker1 = new DurableReminderWorker<Guid, string>(
+                reminderStore,
+                dispatcher,
+                TimeSpan.FromMilliseconds(10),
+                claimLeaseDuration: TimeSpan.FromSeconds(5),
+                claimOwner: "worker-1");
+            await using var worker2 = new DurableReminderWorker<Guid, string>(
+                reminderStore,
+                dispatcher,
+                TimeSpan.FromMilliseconds(10),
+                claimLeaseDuration: TimeSpan.FromSeconds(5),
+                claimOwner: "worker-2");
+
+            var timeoutAt = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (DateTimeOffset.UtcNow < timeoutAt && dispatcher.DispatchCount == 0)
+            {
+                await Task.Delay(20);
+            }
+
+            await Task.Delay(250);
+
+            Assert.Equal(1, dispatcher.DispatchCount);
+            Assert.Empty(await reminderStore.ReadDueAsync(DateTimeOffset.UtcNow.AddSeconds(1)));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Json_claim_expires_and_rejects_stale_completion()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "active-aggregate-reminders", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+
+        try
+        {
+#pragma warning disable CS0618
+            var reminderStore = new JsonFileDurableReminderStore<Guid, string>(
+                Path.Combine(directory, "reminders.json"));
+#pragma warning restore CS0618
+            var now = DateTimeOffset.UtcNow;
+            var reminder = new DurableReminder<Guid, string>(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "expire",
+                Guid.NewGuid(),
+                now.AddSeconds(-1));
+            await reminderStore.UpsertAsync(reminder);
+
+            var owner1Claim = await reminderStore.ClaimDueAsync(
+                now,
+                now.AddSeconds(1),
+                "owner-1");
+            var owner2Blocked = await reminderStore.ClaimDueAsync(
+                now.AddMilliseconds(500),
+                now.AddSeconds(2),
+                "owner-2");
+            var owner2Claim = await reminderStore.ClaimDueAsync(
+                now.AddSeconds(2),
+                now.AddSeconds(4),
+                "owner-2");
+
+            Assert.Single(owner1Claim);
+            Assert.Empty(owner2Blocked);
+            Assert.Single(owner2Claim);
+            Assert.False(await reminderStore.MarkCompletedAsync(
+                reminder.ReminderId,
+                "owner-1",
+                now.AddSeconds(2)));
+            Assert.True(await reminderStore.MarkCompletedAsync(
+                reminder.ReminderId,
+                "owner-2",
+                now.AddSeconds(3)));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private sealed class FailingOutboxHandler : IOutboxMessageHandler
     {
         public Task<bool> HandleAsync(
@@ -145,6 +253,36 @@ public sealed class DurableReminderTests
             _ = message;
             _ = cancellationToken;
             throw new InvalidOperationException("Simulated handler failure.");
+        }
+    }
+
+    private sealed class ProbeDispatcher : ICommandDispatcher<Guid, string>
+    {
+        private readonly TimeSpan _delay;
+        private int _dispatchCount;
+
+        public ProbeDispatcher(TimeSpan delay)
+        {
+            _delay = delay;
+        }
+
+        public int DispatchCount => Volatile.Read(ref _dispatchCount);
+
+        public async Task<CommandReceipt<Guid>> DispatchAsync(
+            UnstampedAggregateCommand<Guid, string> command,
+            CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _dispatchCount);
+            await Task.Delay(_delay, cancellationToken).ConfigureAwait(false);
+            return new CommandReceipt<Guid>(
+                command.MessageId ?? Guid.NewGuid(),
+                command.AggregateId,
+                IsSuccess: true,
+                IsDuplicate: false,
+                ErrorCode: null,
+                ErrorMessage: null,
+                ResultingVersion: 1,
+                CompletedAtUtc: DateTimeOffset.UtcNow);
         }
     }
 }

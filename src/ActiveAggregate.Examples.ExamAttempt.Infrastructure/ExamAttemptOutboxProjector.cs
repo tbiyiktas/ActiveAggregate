@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using ActiveAggregate.Domain;
 using ActiveAggregate.Examples.ExamAttempt.Domain;
 using ActiveAggregate.Runtime;
 using ExamAttemptAggregate = ActiveAggregate.Examples.ExamAttempt.Domain.ExamAttempt;
@@ -8,46 +9,77 @@ namespace ActiveAggregate.Examples.ExamAttempt.Infrastructure;
 
 /// <summary>
 /// Minimal CQRS projection used by the sample. It consumes Outbox messages and builds
-/// a read model without querying the Aggregate mailbox.
+/// a read model. When IExamAttemptReadModelStore is provided, the projection is persistent
+/// and survives process restarts. Without it, projection is in-memory only.
 /// </summary>
 public sealed class ExamAttemptOutboxProjector : IOutboxMessageHandler
 {
     private readonly ConcurrentDictionary<Guid, MutableAttemptProjection> _projections = new();
+    private readonly IExamAttemptReadModelStore? _readModelStore;
     private readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly IReadOnlyDictionary<string, Func<OutboxMessageRecord, bool>> _handlers;
+    private readonly IReadOnlyDictionary<string, Func<OutboxMessageRecord, CancellationToken, Task<bool>>> _handlers;
 
-    public ExamAttemptOutboxProjector()
+    public ExamAttemptOutboxProjector(IExamAttemptReadModelStore? readModelStore = null)
     {
-        _handlers = new Dictionary<string, Func<OutboxMessageRecord, bool>>(StringComparer.Ordinal)
+        _readModelStore = readModelStore;
+        _handlers = new Dictionary<string, Func<OutboxMessageRecord, CancellationToken, Task<bool>>>(StringComparer.Ordinal)
         {
-            [EventTypeName<ExamAttemptStartedDomainEvent>()] = ApplyStarted,
-            [EventTypeName<ExamAnswerRecordedDomainEvent>()] = ApplyAnswerRecorded,
-            [EventTypeName<ExamAnswerClearedDomainEvent>()] = ApplyAnswerCleared,
-            [EventTypeName<ExamQuestionFlagChangedDomainEvent>()] = ApplyQuestionFlagChanged,
-            [EventTypeName<ExamAttemptSubmittedDomainEvent>()] = ApplySubmitted,
-            [EventTypeName<ExamAttemptExpiredDomainEvent>()] = ApplyExpired,
-            [EventTypeName<ExamAttemptCancelledDomainEvent>()] = ApplyCancelled
+            [EventTypeName<ExamAttemptStartedDomainEvent>()] = ApplyStartedAsync,
+            [EventTypeName<ExamAnswerRecordedDomainEvent>()] = ApplyAnswerRecordedAsync,
+            [EventTypeName<ExamAnswerClearedDomainEvent>()] = ApplyAnswerClearedAsync,
+            [EventTypeName<ExamQuestionFlagChangedDomainEvent>()] = ApplyQuestionFlagChangedAsync,
+            [EventTypeName<ExamAttemptSubmittedDomainEvent>()] = ApplySubmittedAsync,
+            [EventTypeName<ExamAttemptExpiredDomainEvent>()] = ApplyExpiredAsync,
+            [EventTypeName<ExamAttemptCancelledDomainEvent>()] = ApplyCancelledAsync
         };
     }
 
     public async Task<int> ProjectPendingAsync(
-        IAtomicAggregateStore<ExamAttemptAggregate, Guid, ExamAttemptCommand> store,
+        IAtomicAggregateTurnExecutor<ExamAttemptAggregate, Guid, ExamAttemptCommand> store,
         int batchSize = 100,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(store);
+
         var processor = new OutboxProcessor<ExamAttemptAggregate, Guid, ExamAttemptCommand>(
             store,
             [this]);
         return await processor.ProcessPendingAsync(batchSize, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<bool> HandleAsync(
+    public async Task<bool> HandleAsync(
         OutboxMessageRecord message,
         CancellationToken cancellationToken = default)
     {
-        _ = cancellationToken;
-        return Task.FromResult(TryApply(message));
+        var applied = await TryApplyAsync(message, cancellationToken).ConfigureAwait(false);
+
+        if (applied && _readModelStore != null)
+        {
+            // Persist the updated projection for durability across restarts
+            await _readModelStore.SetLastProcessedEventIdAsync(message.Id, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return applied;
+    }
+
+    public async Task<ExamAttemptReadModel?> FindAsync(
+        Guid attemptId,
+        CancellationToken cancellationToken = default)
+    {
+        // First try in-memory cache
+        if (_projections.TryGetValue(attemptId, out var projection))
+        {
+            return projection.ToReadModel();
+        }
+
+        // If persistence is available, try loading from store
+        if (_readModelStore != null)
+        {
+            return await _readModelStore.FindAsync(attemptId, cancellationToken).ConfigureAwait(false);
+        }
+
+        return null;
     }
 
     public ExamAttemptReadModel? Find(Guid attemptId) =>
@@ -55,81 +87,162 @@ public sealed class ExamAttemptOutboxProjector : IOutboxMessageHandler
             ? projection.ToReadModel()
             : null;
 
-    private bool TryApply(OutboxMessageRecord message)
+    private Task<bool> TryApplyAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
-        return _handlers.TryGetValue(message.EventType, out var handler) && handler(message);
+        return _handlers.TryGetValue(message.EventType, out var handler)
+            ? handler(message, cancellationToken)
+            : Task.FromResult(false);
     }
 
-    private bool ApplyStarted(OutboxMessageRecord message)
+    private async Task<bool> ApplyStartedAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAttemptStartedDomainEvent>(message.Payload);
-        _projections[domainEvent.AttemptId] = MutableAttemptProjection.Start(domainEvent);
+        var projection = MutableAttemptProjection.Start(domainEvent);
+        _projections[domainEvent.AttemptId] = projection;
+
+        await PersistAsync(projection, cancellationToken).ConfigureAwait(false);
         return true;
     }
 
-    private bool ApplyAnswerRecorded(OutboxMessageRecord message)
+    private Task<bool> ApplyAnswerRecordedAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAnswerRecordedDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection =>
-            projection.RecordAnswer(domainEvent.QuestionId, domainEvent.OptionId));
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.RecordAnswer(domainEvent.QuestionId, domainEvent.OptionId),
+            cancellationToken);
     }
 
-    private bool ApplyAnswerCleared(OutboxMessageRecord message)
+    private Task<bool> ApplyAnswerClearedAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAnswerClearedDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection => projection.ClearAnswer(domainEvent.QuestionId));
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.ClearAnswer(domainEvent.QuestionId),
+            cancellationToken);
     }
 
-    private bool ApplyQuestionFlagChanged(OutboxMessageRecord message)
+    private Task<bool> ApplyQuestionFlagChangedAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamQuestionFlagChangedDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection =>
-            projection.SetFlag(domainEvent.QuestionId, domainEvent.IsFlagged));
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.SetFlag(domainEvent.QuestionId, domainEvent.IsFlagged),
+            cancellationToken);
     }
 
-    private bool ApplySubmitted(OutboxMessageRecord message)
+    private Task<bool> ApplySubmittedAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAttemptSubmittedDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection =>
-            projection.Complete(
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.Complete(
                 "Submitted",
                 domainEvent.OccurredAtUtc,
                 domainEvent.EarnedScore,
-                domainEvent.MaximumScore));
+                domainEvent.MaximumScore),
+            cancellationToken);
     }
 
-    private bool ApplyExpired(OutboxMessageRecord message)
+    private Task<bool> ApplyExpiredAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAttemptExpiredDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection =>
-            projection.Complete(
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.Complete(
                 "Expired",
                 domainEvent.OccurredAtUtc,
                 domainEvent.EarnedScore,
-                domainEvent.MaximumScore));
+                domainEvent.MaximumScore),
+            cancellationToken);
     }
 
-    private bool ApplyCancelled(OutboxMessageRecord message)
+    private Task<bool> ApplyCancelledAsync(
+        OutboxMessageRecord message,
+        CancellationToken cancellationToken)
     {
         var domainEvent = Deserialize<ExamAttemptCancelledDomainEvent>(message.Payload);
-        return Apply(domainEvent.AttemptId, projection =>
-            projection.Cancel(domainEvent.OccurredAtUtc));
+        return ApplyAsync(
+            domainEvent.AttemptId,
+            projection => projection.Cancel(domainEvent.OccurredAtUtc),
+            cancellationToken);
     }
 
     private static string EventTypeName<TEvent>() =>
-        typeof(TEvent).AssemblyQualifiedName
-        ?? typeof(TEvent).FullName
-        ?? typeof(TEvent).Name;
+        GetStableTypeName(typeof(TEvent));
 
-    private bool Apply(Guid attemptId, Action<MutableAttemptProjection> apply)
+    private static string GetStableTypeName(Type eventType)
+    {
+        // Check if the event type implements stable IIntegrationEventType
+        if (typeof(IIntegrationEventType).IsAssignableFrom(eventType))
+        {
+            var property = eventType.GetProperty(
+                "TypeName",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
+
+            if (property?.PropertyType == typeof(string))
+            {
+                return (string)property.GetValue(null)!;
+            }
+        }
+
+        // Fallback for events without stable type names
+        return eventType.AssemblyQualifiedName
+            ?? eventType.FullName
+            ?? eventType.Name;
+    }
+
+    private async Task<bool> ApplyAsync(
+        Guid attemptId,
+        Action<MutableAttemptProjection> apply,
+        CancellationToken cancellationToken)
     {
         if (!_projections.TryGetValue(attemptId, out var projection))
         {
-            return false;
+            if (_readModelStore == null)
+            {
+                return false;
+            }
+
+            var model = await _readModelStore.FindAsync(attemptId, cancellationToken).ConfigureAwait(false);
+            if (model == null)
+            {
+                return false;
+            }
+
+            projection = MutableAttemptProjection.FromReadModel(model);
+            _projections[attemptId] = projection;
         }
 
         apply(projection);
+
+        await PersistAsync(projection, cancellationToken).ConfigureAwait(false);
         return true;
+    }
+
+    private async Task PersistAsync(
+        MutableAttemptProjection projection,
+        CancellationToken cancellationToken)
+    {
+        if (_readModelStore != null)
+        {
+            await _readModelStore.UpsertAsync(projection.ToReadModel(), cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     private TEvent Deserialize<TEvent>(string payload)
@@ -153,6 +266,29 @@ public sealed class ExamAttemptOutboxProjector : IOutboxMessageHandler
             Status = "InProgress";
         }
 
+        private MutableAttemptProjection(ExamAttemptReadModel model)
+        {
+            AttemptId = model.AttemptId;
+            CandidateId = model.CandidateId;
+            ExamFormSnapshotId = model.ExamFormSnapshotId;
+            Status = model.Status;
+            StartedAtUtc = model.StartedAtUtc;
+            ExpiresAtUtc = model.ExpiresAtUtc;
+            CompletedAtUtc = model.CompletedAtUtc;
+            QuestionCount = model.QuestionCount;
+            EarnedScore = model.EarnedScore;
+            MaximumScore = model.MaximumScore;
+
+            foreach (var question in model.Questions)
+            {
+                _questions[question.QuestionId] = new MutableQuestionProjection(question.QuestionId)
+                {
+                    SelectedOptionId = question.SelectedOptionId,
+                    IsFlagged = question.IsFlagged
+                };
+            }
+        }
+
         public Guid AttemptId { get; }
 
         public Guid CandidateId { get; }
@@ -174,6 +310,8 @@ public sealed class ExamAttemptOutboxProjector : IOutboxMessageHandler
         public decimal? MaximumScore { get; private set; }
 
         public static MutableAttemptProjection Start(ExamAttemptStartedDomainEvent domainEvent) => new(domainEvent);
+
+        public static MutableAttemptProjection FromReadModel(ExamAttemptReadModel model) => new(model);
 
         public void RecordAnswer(Guid questionId, Guid optionId)
         {
